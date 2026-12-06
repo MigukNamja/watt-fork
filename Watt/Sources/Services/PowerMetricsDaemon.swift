@@ -5,7 +5,21 @@ class PowerMetricsDaemon: ObservableObject {
 
     private let daemonLabel = "com.watt.powermetrics"
     private let daemonPlistPath = "/Library/LaunchDaemons/com.watt.powermetrics.plist"
-    private let metricsFilePath = "/tmp/watt_powermetrics.plist"
+    // Root-owned data directory (issue #1, task 3). The daemon used to write
+    // into world-writable /tmp, where a planted symlink gets root writing
+    // through it. The directory is created by the install script with
+    // explicit ownership and mode, before anything writes into it.
+    private let dataDirectory = "/Library/Application Support/Watt"
+    // Root-owned wrapper the LaunchDaemon runs instead of powermetrics
+    // directly. It bounds the metrics file (issue #1, task 4): powermetrics
+    // is restarted every rotateWindowSeconds so it writes a fresh file, and
+    // at most one rotated generation is kept.
+    private let collectorScriptPath = "/Library/Application Support/Watt/watt-collect.sh"
+    private let metricsFilePath = "/Library/Application Support/Watt/watt_powermetrics.plist"
+    // Note (issue #1, task 3): installs from older versions left a
+    // powermetrics file in a shared writable location. Nothing reads or
+    // writes it anymore after the service is replaced; it is inert data
+    // and can be deleted by hand.
 
     @Published var isInstalled: Bool = false
     @Published var isRunning: Bool = false
@@ -22,9 +36,11 @@ class PowerMetricsDaemon: ObservableObject {
 
     private var readTimer: Timer?
     private let sampleIntervalMs: Double = 1000
+    // Rotation window of the collector wrapper. The app only ever reads the
+    // tail of the metrics file, so rotating every 5 minutes bounds the file
+    // at roughly 5 minutes of samples regardless of whether Watt is running.
+    private let rotateWindowSeconds = 300
     private var lastFileModDate: Date?
-    private var lastTruncateTime: Date = Date()
-    private let truncateIntervalSeconds: TimeInterval = 300
     private var isAppVisible: Bool = false
 
     init() {
@@ -35,8 +51,29 @@ class PowerMetricsDaemon: ObservableObject {
         stopReading()
     }
 
+    // MARK: - AppleScript escaping (issue #1, task 6)
+
+    /// Escapes a value for interpolation into a double-quoted AppleScript
+    /// string literal. `osascript` takes no script data via argv, so every
+    /// interpolation in `install()` and `uninstall()` goes through this —
+    /// backslash, double quote, and newline — keeping the root shell one
+    /// careless edit away from command injection even if a value ever stops
+    /// being a compile-time constant.
+    private func appleScriptString(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
+    }
+
     func checkInstallation() {
-        isInstalled = FileManager.default.fileExists(atPath: daemonPlistPath)
+        let fm = FileManager.default
+        // A legacy install (old plist running powermetrics directly, writing
+        // to a shared writable location) has no collector script; treat it as
+        // not installed so the UI offers an explicit reinstall, which
+        // replaces the old daemon via bootout/bootstrap.
+        isInstalled = fm.fileExists(atPath: daemonPlistPath) && fm.fileExists(atPath: collectorScriptPath)
         if isInstalled { startReading() }
     }
 
@@ -44,6 +81,11 @@ class PowerMetricsDaemon: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
 
+            // The plist and the collector script are written by the root
+            // shell itself via heredocs (issue #1, task 2): the unprivileged
+            // side never stages a file at a path a privileged command reads,
+            // so an admin dialog that sits open cannot be raced by swapping
+            // or symlinking a staged file into arbitrary root execution.
             let daemonPlist = """
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -53,15 +95,8 @@ class PowerMetricsDaemon: ObservableObject {
     <string>\(self.daemonLabel)</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/bin/powermetrics</string>
-        <string>--samplers</string>
-        <string>cpu_power,gpu_power,ane_power</string>
-        <string>-f</string>
-        <string>plist</string>
-        <string>-i</string>
-        <string>\(Int(self.sampleIntervalMs))</string>
-        <string>-o</string>
-        <string>\(self.metricsFilePath)</string>
+        <string>/bin/sh</string>
+        <string>\(self.collectorScriptPath)</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -71,40 +106,79 @@ class PowerMetricsDaemon: ObservableObject {
 </plist>
 """
 
-            let tempPlist = "/tmp/watt-install-plist.plist"
+            let collectorScript = """
+#!/bin/sh
+# Watt metrics collector. Runs as root, launched by launchd from
+# /Library/LaunchDaemons/com.watt.powermetrics.plist (KeepAlive restarts
+# this script if it ever exits).
+#
+# Bounds the metrics file instead of letting it grow without bound (issue
+# #1, task 4): powermetrics is restarted every ROTATE_SECONDS so it writes
+# a fresh file; the finished file is kept only as "$OUT.old", so on disk
+# there is at most the current window plus one previous window, whether or
+# not the Watt app is running. The app reads only the tail of "$OUT", so
+# rotation is invisible to it.
+DIR='\(self.dataDirectory)'
+OUT="$DIR/watt_powermetrics.plist"
+ROTATE_SECONDS=\(self.rotateWindowSeconds)
 
-            do {
-                try daemonPlist.write(toFile: tempPlist, atomically: true, encoding: .utf8)
-            } catch {
-                DispatchQueue.main.async {
-                    self.lastError = "Failed to create temp file: \(error.localizedDescription)"
-                }
-                return
-            }
+while :; do
+  /bin/rm -f "$OUT.old"
+  if [ -f "$OUT" ]; then
+    /bin/mv -f "$OUT" "$OUT.old"
+  fi
+  /usr/bin/powermetrics --samplers cpu_power,gpu_power,ane_power -f plist -i \(Int(self.sampleIntervalMs)) -o "$OUT" &
+  PM_PID=$!
+  ( /bin/sleep "$ROTATE_SECONDS"; /bin/kill "$PM_PID" 2>/dev/null ) &
+  TIMER_PID=$!
+  wait "$PM_PID"
+  /bin/kill "$TIMER_PID" 2>/dev/null
+done
+"""
 
-            let installCmd = """
-cp '\(tempPlist)' '\(self.daemonPlistPath)' && \
-chmod 644 '\(self.daemonPlistPath)' && \
-chown root:wheel '\(self.daemonPlistPath)' && \
-launchctl bootout system '\(self.daemonPlistPath)' 2>/dev/null; \
-launchctl bootstrap system '\(self.daemonPlistPath)' && \
-rm -f '\(tempPlist)'
+            // Every interpolated value above is a compile-time constant, and
+            // the finished command is escaped for the AppleScript string
+            // literal regardless. Quoted heredoc delimiters keep the shell
+            // from expanding anything inside the two file bodies. `set -e`
+            // aborts before `launchctl bootstrap` if any earlier step fails.
+            let shellScript = """
+set -e
+/bin/mkdir -p '\(self.dataDirectory)'
+/bin/chmod 755 '\(self.dataDirectory)'
+/bin/chown root:wheel '\(self.dataDirectory)'
+cat > '\(self.daemonPlistPath)' <<'WATT_DAEMON_PLIST_EOF'
+\(daemonPlist)
+WATT_DAEMON_PLIST_EOF
+cat > '\(self.collectorScriptPath)' <<'WATT_COLLECTOR_EOF'
+\(collectorScript)
+WATT_COLLECTOR_EOF
+/bin/chmod 644 '\(self.daemonPlistPath)'
+/bin/chown root:wheel '\(self.daemonPlistPath)'
+/bin/chmod 755 '\(self.collectorScriptPath)'
+/bin/chown root:wheel '\(self.collectorScriptPath)'
+/bin/launchctl bootout system '\(self.daemonPlistPath)' 2>/dev/null || true
+/bin/launchctl bootstrap system '\(self.daemonPlistPath)'
 """
 
             let promptText = """
-Watt needs administrator privileges to install a system service for accurate hardware monitoring.
+Watt needs administrator privileges to install the metrics service that reads CPU, GPU, and ANE power data.
 
 What this does:
-• Runs Apple's 'powermetrics' tool to read CPU, GPU, and ANE usage
-• Provides real-time usage data updated every \(Int(self.sampleIntervalMs))ms
+• Installs a background service (a launchd daemon) that runs as root
+• The service starts automatically at every boot and stays running (launchd KeepAlive)
+• It runs Apple's powermetrics tool to sample CPU, GPU, and ANE usage every second
+• It writes a telemetry data file that Watt rotates automatically to keep it small
 
-Files installed:
+Files created:
 • /Library/LaunchDaemons/com.watt.powermetrics.plist
+• /Library/Application Support/Watt/watt-collect.sh
+• /Library/Application Support/Watt/watt_powermetrics.plist (data, plus one rotated copy)
 
-This is a one-time setup that persists across reboots.
+This is a one-time setup that persists across reboots. You can remove the service at any time from Watt's Settings.
 """
+
             let appleScript = """
-do shell script "\(installCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))" with administrator privileges with prompt "\(promptText.replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: "\\n"))"
+do shell script "\(self.appleScriptString(shellScript))" with administrator privileges with prompt "\(self.appleScriptString(promptText))"
 """
 
             let process = Process()
@@ -145,24 +219,30 @@ do shell script "\(installCmd.replacingOccurrences(of: "\\", with: "\\\\").repla
     }
 
     func uninstall() {
-        let uninstallCmd = """
-launchctl bootout system '\(daemonPlistPath)' 2>/dev/null; \
-rm -f '\(daemonPlistPath)' '\(metricsFilePath)'
+        // Constants only, and escaped like every other privileged string.
+        let shellScript = """
+/bin/launchctl bootout system '\(daemonPlistPath)' 2>/dev/null || true
+/bin/rm -f '\(daemonPlistPath)' '\(collectorScriptPath)' '\(metricsFilePath)' '\(metricsFilePath).old'
+/bin/rmdir '\(dataDirectory)' 2>/dev/null || true
 """
 
         let uninstallPrompt = """
-Watt will remove the system monitoring service.
+Watt will remove the root metrics service (which runs at every boot).
 
 Files to be removed:
 • /Library/LaunchDaemons/com.watt.powermetrics.plist
+• /Library/Application Support/Watt/watt-collect.sh
+• /Library/Application Support/Watt/watt_powermetrics.plist (and its rotated copy)
 
 CPU, GPU, and ANE metrics will no longer be available after removal.
 """
+
         let appleScript = """
-do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(uninstallPrompt.replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: "\\n"))"
+do shell script "\(self.appleScriptString(shellScript))" with administrator privileges with prompt "\(self.appleScriptString(uninstallPrompt))"
 """
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
             process.arguments = ["-e", appleScript]
@@ -172,13 +252,13 @@ do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(u
                 process.waitUntilExit()
 
                 DispatchQueue.main.async {
-                    self?.isInstalled = false
-                    self?.isRunning = false
-                    self?.stopReading()
+                    self.isInstalled = false
+                    self.isRunning = false
+                    self.stopReading()
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self?.lastError = error.localizedDescription
+                    self.lastError = error.localizedDescription
                 }
             }
         }
@@ -221,13 +301,17 @@ do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(u
             lastFileModDate = modDate
         }
 
-        // CRITICAL FIX: Only read the TAIL of the file (last 64KB) instead of the entire file.
-        // The powermetrics file grows unbounded and can reach several GB,
-        // causing massive memory usage if we read it entirely.
+        // Read only the TAIL of the file (last 64KB): a single plist sample
+        // is ~8-15KB, and the collector wrapper rotates the file every few
+        // minutes, so the tail always holds the freshest samples. (Issue #1,
+        // task 4: growth is now bounded on the daemon side by rotation; the
+        // app's old in-place truncation was dead code — it could not run
+        // while Watt was closed, and a root-owned file made it a silent
+        // no-op even while open.)
         guard let handle = FileHandle(forReadingAtPath: metricsFilePath) else { return }
         defer { try? handle.close() }
 
-        let tailSize: UInt64 = 65536  // 64KB is plenty for a single plist sample (~8-15KB)
+        let tailSize: UInt64 = 65536
         let fileSize = handle.seekToEndOfFile()
 
         let readStart: UInt64
@@ -251,28 +335,6 @@ do shell script "\(uninstallCmd)" with administrator privileges with prompt "\(u
         guard plistData.count > 100,
               let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any] else { return }
         parseMetrics(plist)
-
-        if Date().timeIntervalSince(lastTruncateTime) > truncateIntervalSeconds && fileSize > 1_000_000 {
-            truncateMetricsFile()
-            lastTruncateTime = Date()
-        }
-    }
-
-    private func truncateMetricsFile() {
-        guard let handle = FileHandle(forUpdatingAtPath: metricsFilePath) else { return }
-        defer { try? handle.close() }
-        let fileSize = handle.seekToEndOfFile()
-        guard fileSize > 100_000 else { return }
-
-        handle.seek(toFileOffset: fileSize - 32768)
-        let lastData = handle.readDataToEndOfFile()
-        guard let nullIdx = lastData.firstIndex(of: 0) else { return }
-        let cleanData = Data(lastData.suffix(from: lastData.index(after: nullIdx)))
-        guard !cleanData.isEmpty else { return }
-
-        handle.seek(toFileOffset: 0)
-        handle.write(cleanData)
-        handle.truncateFile(atOffset: UInt64(cleanData.count))
     }
 
     private func parseMetrics(_ plist: [String: Any]) {
