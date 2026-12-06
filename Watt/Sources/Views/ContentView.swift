@@ -860,10 +860,17 @@ struct SettingsView: View {
                         }
                     } else {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("CPU, GPU, and ANE metrics need a background service that runs Apple's powermetrics tool as root. It starts at every boot and keeps running (launchd KeepAlive), and it writes a telemetry file Watt rotates automatically. Watt never installs it without you.")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                            if daemon.needsReinstall {
+                                Text("An outdated version of the metrics service is installed. It runs as root, writes its data to a shared writable location, and can grow without bound. Reinstalling replaces it with the hardened version (root-owned data directory, automatic rotation).")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else {
+                                Text("CPU, GPU, and ANE metrics need a background service that runs Apple's powermetrics tool as root. It starts at every boot and keeps running (launchd KeepAlive), and it writes a telemetry file Watt rotates automatically. Watt never installs it without you.")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
 
                             if let error = daemon.lastError {
                                 Text(error)
@@ -871,7 +878,7 @@ struct SettingsView: View {
                                     .foregroundStyle(.red)
                             }
 
-                            Button("Install Metrics Service…") {
+                            Button(daemon.needsReinstall ? "Reinstall Metrics Service…" : "Install Metrics Service…") {
                                 daemon.lastError = nil
                                 daemon.install()
                             }

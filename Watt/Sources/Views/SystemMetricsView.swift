@@ -17,7 +17,9 @@ struct SystemMetricsSection: View {
                         Image(systemName: "info.circle")
                             .font(.system(size: 9))
                             .foregroundStyle(.secondary)
-                        Text("CPU/GPU/ANE metrics are off — enable in Settings → Metrics Service")
+                        Text(daemon.needsReinstall
+                             ? "Security update: outdated metrics service — reinstall in Settings → Metrics Service"
+                             : "CPU/GPU/ANE metrics are off — enable in Settings → Metrics Service")
                             .font(.system(size: 9, weight: .medium))
                             .foregroundStyle(.secondary)
                     }

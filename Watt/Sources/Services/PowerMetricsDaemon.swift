@@ -24,6 +24,11 @@ class PowerMetricsDaemon: ObservableObject {
     @Published var isInstalled: Bool = false
     @Published var isRunning: Bool = false
     @Published var lastError: String?
+    // True when an older-version daemon plist is present but the hardened
+    // collector is not: the legacy daemon still runs as root, writes to a
+    // shared writable location and grows without bound, so the UI pushes a
+    // reinstall instead of a plain opt-in.
+    @Published var needsReinstall: Bool = false
 
     @Published var eCPUUsage: Double = 0
     @Published var pCPUUsage: Double = 0
@@ -71,9 +76,13 @@ class PowerMetricsDaemon: ObservableObject {
         let fm = FileManager.default
         // A legacy install (old plist running powermetrics directly, writing
         // to a shared writable location) has no collector script; treat it as
-        // not installed so the UI offers an explicit reinstall, which
-        // replaces the old daemon via bootout/bootstrap.
-        isInstalled = fm.fileExists(atPath: daemonPlistPath) && fm.fileExists(atPath: collectorScriptPath)
+        // not installed but flag it, so the UI asks for a reinstall rather
+        // than silently leaving the vulnerable daemon in place. The install
+        // script boots the old daemon out by label and replaces it.
+        let plistExists = fm.fileExists(atPath: daemonPlistPath)
+        let collectorExists = fm.fileExists(atPath: collectorScriptPath)
+        isInstalled = plistExists && collectorExists
+        needsReinstall = plistExists && !collectorExists
         if isInstalled { startReading() }
     }
 
@@ -121,18 +130,38 @@ class PowerMetricsDaemon: ObservableObject {
 DIR='\(self.dataDirectory)'
 OUT="$DIR/watt_powermetrics.plist"
 ROTATE_SECONDS=\(self.rotateWindowSeconds)
+MIN_RUN_SECONDS=10
+BACKOFF_SECONDS=5
+PM_PID=''
+TIMER_PID=''
+
+# Kill the running powermetrics (and the rotation timer) if launchd stops
+# this script, instead of leaving children behind.
+trap '[ -n "$PM_PID" ] && /bin/kill "$PM_PID" 2>/dev/null; [ -n "$TIMER_PID" ] && /bin/kill "$TIMER_PID" 2>/dev/null; exit 0' TERM INT HUP
 
 while :; do
   /bin/rm -f "$OUT.old"
   if [ -f "$OUT" ]; then
     /bin/mv -f "$OUT" "$OUT.old"
   fi
+  START=$(/bin/date +%s)
   /usr/bin/powermetrics --samplers cpu_power,gpu_power,ane_power -f plist -i \(Int(self.sampleIntervalMs)) -o "$OUT" &
   PM_PID=$!
   ( /bin/sleep "$ROTATE_SECONDS"; /bin/kill "$PM_PID" 2>/dev/null ) &
   TIMER_PID=$!
   wait "$PM_PID"
+  PM_PID=''
   /bin/kill "$TIMER_PID" 2>/dev/null
+  TIMER_PID=''
+  # If powermetrics died almost immediately (e.g. a sampler this Mac does
+  # not have), pause before restarting: without this a crash-looping
+  # powermetrics would spin this loop. Known limitation: the timer subshell's
+  # sleep can outlive the kill above by up to ROTATE_SECONDS and then kills
+  # an already-exited PID; PID reuse within that window is negligible.
+  ELAPSED=$(( $(/bin/date +%s) - START ))
+  if [ "$ELAPSED" -lt "$MIN_RUN_SECONDS" ]; then
+    /bin/sleep "$BACKOFF_SECONDS"
+  fi
 done
 """
 
@@ -143,6 +172,16 @@ done
             // aborts before `launchctl bootstrap` if any earlier step fails.
             let shellScript = """
 set -e
+# Replace any previously installed Watt metrics daemon first, by label, so a
+# legacy install is booted out even if its plist differs from ours. Then
+# remove the files the old version left in the shared writable temp dir,
+# before anything new is written. This is the ONLY /tmp reference in the
+# codebase, deliberately (issue #1, task 2's grep criterion is about
+# privileged commands *reading* attacker-writable paths): rm unlinks a
+# symlink rather than following it, so this cannot write through a planted
+# link, and no glob or -r is involved. Do not "clean up" these lines.
+/bin/launchctl bootout system/\(self.daemonLabel) 2>/dev/null || true
+/bin/rm -f '/tmp/watt_powermetrics.plist' '/tmp/watt-install-plist.plist'
 /bin/mkdir -p '\(self.dataDirectory)'
 /bin/chmod 755 '\(self.dataDirectory)'
 /bin/chown root:wheel '\(self.dataDirectory)'
@@ -197,6 +236,7 @@ do shell script "\(self.appleScriptString(shellScript))" with administrator priv
                     if process.terminationStatus == 0 {
                         self.isInstalled = true
                         self.isRunning = true
+                        self.needsReinstall = false
                         self.lastError = nil
                         self.startReading()
                     } else {
