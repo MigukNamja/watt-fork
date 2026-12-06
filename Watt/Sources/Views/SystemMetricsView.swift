@@ -4,10 +4,26 @@ import SwiftUI
 
 struct SystemMetricsSection: View {
     @ObservedObject var metricsService: SystemMetricsService
+    @ObservedObject private var daemon = PowerMetricsDaemon.shared
 
     var body: some View {
         NativeSectionView(title: metricsService.metrics.chip.name + " (cores: \(metricsService.metrics.chip.eCoreCount)E+\(metricsService.metrics.chip.pCoreCount)P+\(metricsService.metrics.chip.gpuCoreCount)GPU)") {
             VStack(spacing: 6) {
+                // Issue #1, task 5: when the metrics service is not installed,
+                // CPU/GPU/ANE rows show zeros; point at the explicit opt-in
+                // instead of leaving the numbers unexplained.
+                if !daemon.isInstalled {
+                    HStack(spacing: 4) {
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                        Text("CPU/GPU/ANE metrics are off — enable in Settings → Metrics Service")
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
                 // E-CPU and P-CPU side by side
                 HStack(spacing: 6) {
                     CPUClusterView(

@@ -20,7 +20,11 @@ class SystemMetricsService: ObservableObject {
         readMemoryInfo()
         setupPowerMetricsBinding()
         startMemoryMonitoring()
-        powerMetricsDaemon.isInstalled ? powerMetricsDaemon.startReading() : powerMetricsDaemon.install()
+        // Issue #1, task 5: never install the privileged metrics service on
+        // our own — a fresh launch must not raise an admin prompt. Reading
+        // starts only when the service is already installed; installation is
+        // an explicit user action (Settings → Metrics Service).
+        if powerMetricsDaemon.isInstalled { powerMetricsDaemon.startReading() }
     }
 
     deinit {
