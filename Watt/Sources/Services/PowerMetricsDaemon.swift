@@ -428,9 +428,28 @@ do shell script "\(self.appleScriptString(shellScript))" with administrator priv
         if let proc = plist["processor"] as? [String: Any] {
             if let clusters = proc["clusters"] as? [[String: Any]] {
                 var (eUsages, pUsages) = ([Double](), [Double]())
+                let elapsedNs = plist["elapsed_ns"] as? Double
                 for c in clusters {
-                    guard let name = c["name"] as? String, let idle = c["idle_ratio"] as? Double else { continue }
-                    let usage = (1.0 - idle) * 100.0
+                    guard let name = c["name"] as? String else { continue }
+                    // macOS 26/27 zeroes the cluster-level idle_ratio/idle_ns
+                    // but populates the per-core cpus array, so average the
+                    // cores' idle ratios; the cluster keys stay as the
+                    // older-macOS fallback.
+                    var coreUsages = [Double]()
+                    if let cpus = c["cpus"] as? [[String: Any]] {
+                        for core in cpus {
+                            if let r = core["idle_ratio"] as? Double {
+                                coreUsages.append((1.0 - r) * 100.0)
+                            } else if let ns = core["idle_ns"] as? Double, let e = elapsedNs, e > 0 {
+                                coreUsages.append((1.0 - ns / e) * 100.0)
+                            }
+                        }
+                    }
+                    if coreUsages.isEmpty, let idle = c["idle_ratio"] as? Double {
+                        coreUsages.append((1.0 - idle) * 100.0)
+                    }
+                    guard !coreUsages.isEmpty else { continue }
+                    let usage = coreUsages.reduce(0, +) / Double(coreUsages.count)
                     // Apple Silicon cluster names: "P*" is performance;
                     // efficiency clusters are "E*" on older macOS and
                     // "S*-Cluster" on macOS 26/27 (verified on an M5 Ultra).
@@ -453,7 +472,15 @@ do shell script "\(self.appleScriptString(shellScript))" with administrator priv
         }
 
         if let g = plist["gpu"] as? [String: Any] {
-            if let idle = g["idle_ratio"] as? Double { gpu = (1.0 - idle) * 100.0 }
+            // macOS 26/27 zeroes gpu.idle_ratio too; the DVFM state table
+            // carries the real time split — time in the lowest frequency
+            // state is idle time, everything above it is busy.
+            if let states = g["dvfm_states"] as? [[String: Any]],
+               let lowest = states.first, let r = lowest["used_ratio"] as? Double {
+                gpu = (1.0 - r) * 100.0
+            } else if let idle = g["idle_ratio"] as? Double {
+                gpu = (1.0 - idle) * 100.0
+            }
             if gpuPwr == 0, let e = g["gpu_energy"] as? Double { gpuPwr = e / sampleIntervalMs }
         }
 
