@@ -370,6 +370,11 @@ class PowerMonitorService: ObservableObject {
         let smcSystem = smcReader.readFloat("PSTR") ?? 0
         let smcWall = smcReader.readFloat("PDTR") ?? 0
         let smcBattery = smcReader.readFloat("SBAP") ?? 0
+        // Desktop Macs (Mac mini/Studio, no battery) expose no useful SMC
+        // system power — PSTR reads 0 — so the big watt readout stays 0.00W
+        // even with a healthy metrics daemon. Fall back to the daemon's
+        // package power (watts) when SMC gives nothing.
+        let daemonPower = PowerMetricsDaemon.shared.packagePower
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
@@ -379,7 +384,7 @@ class PowerMonitorService: ObservableObject {
             self.powerTelemetry = telemetry
             self.portInfo = port
 
-            let newSystemPower = Double(smcSystem)
+            let newSystemPower = Double(smcSystem) > 0 ? Double(smcSystem) : (daemonPower > 0 ? daemonPower : 0)
             let newBatteryPower = Double(smcBattery)
             if abs(newSystemPower - self.systemPower) > self.powerChangeThreshold {
                 self.systemPower = newSystemPower
@@ -393,6 +398,10 @@ class PowerMonitorService: ObservableObject {
                 newWallPower = self.systemPower + abs(self.batteryPower)
             } else if battery?.isPluggedIn == true {
                 newWallPower = max(0, self.systemPower - self.batteryPower)
+            } else if battery == nil {
+                // Desktop Mac: every watt comes from the wall, so with no
+                // battery telemetry the wall tile mirrors system power.
+                newWallPower = self.systemPower
             } else {
                 newWallPower = 0
             }

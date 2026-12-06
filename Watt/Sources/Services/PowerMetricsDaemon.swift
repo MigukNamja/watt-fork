@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 class PowerMetricsDaemon: ObservableObject {
     static let shared = PowerMetricsDaemon()
@@ -184,7 +185,7 @@ set -e
 /bin/rm -f '/tmp/watt_powermetrics.plist' '/tmp/watt-install-plist.plist'
 /bin/mkdir -p '\(self.dataDirectory)'
 /bin/chmod 755 '\(self.dataDirectory)'
-/bin/chown root:wheel '\(self.dataDirectory)'
+/usr/sbin/chown root:wheel '\(self.dataDirectory)'
 cat > '\(self.daemonPlistPath)' <<'WATT_DAEMON_PLIST_EOF'
 \(daemonPlist)
 WATT_DAEMON_PLIST_EOF
@@ -192,9 +193,9 @@ cat > '\(self.collectorScriptPath)' <<'WATT_COLLECTOR_EOF'
 \(collectorScript)
 WATT_COLLECTOR_EOF
 /bin/chmod 644 '\(self.daemonPlistPath)'
-/bin/chown root:wheel '\(self.daemonPlistPath)'
+/usr/sbin/chown root:wheel '\(self.daemonPlistPath)'
 /bin/chmod 755 '\(self.collectorScriptPath)'
-/bin/chown root:wheel '\(self.collectorScriptPath)'
+/usr/sbin/chown root:wheel '\(self.collectorScriptPath)'
 /bin/launchctl bootout system '\(self.daemonPlistPath)' 2>/dev/null || true
 # bootout is asynchronous: bootstrapping the same label right after can
 # collide with launchd's teardown ("Operation already in progress"), which
@@ -369,40 +370,118 @@ do shell script "\(self.appleScriptString(shellScript))" with administrator priv
             lastFileModDate = modDate
         }
 
-        // Read only the TAIL of the file (last 64KB): a single plist sample
-        // is ~8-15KB, and the collector wrapper rotates the file every few
-        // minutes, so the tail always holds the freshest samples. (Issue #1,
-        // task 4: growth is now bounded on the daemon side by rotation; the
-        // app's old in-place truncation was dead code — it could not run
-        // while Watt was closed, and a root-owned file made it a silent
-        // no-op even while open.)
+        // Read only the TAIL of the file, then split it into records and
+        // parse the newest one that parses. (Issue #1, task 4: growth is
+        // bounded on the daemon side by rotation; the app's old in-place
+        // truncation was dead code.) On-device lessons from an M5 Ultra
+        // (Mac17,15):
+        //  - a single sample is ~100KB there (30 CPU cores + 64 GPUs of
+        //    per-core frequency/residency data), NOT the 8-15KB a laptop
+        //    produces — the old 64KB window could miss whole records;
+        //  - the newest record may be mid-write, so parsing must fall back
+        //    to older records instead of giving up.
         guard let handle = FileHandle(forReadingAtPath: metricsFilePath) else { return }
         defer { try? handle.close() }
 
-        let tailSize: UInt64 = 65536
+        let tailSize: UInt64 = 1024 * 1024
         let fileSize = handle.seekToEndOfFile()
-
-        let readStart: UInt64
-        if fileSize > tailSize {
-            readStart = fileSize - tailSize
-            handle.seek(toFileOffset: readStart)
-        } else {
-            handle.seek(toFileOffset: 0)
-        }
-
+        let readStart = fileSize > tailSize ? fileSize - tailSize : 0
+        handle.seek(toFileOffset: readStart)
+        // readDataToEndOfFile returns a fresh, 0-based Data.
         let data = handle.readDataToEndOfFile()
         guard !data.isEmpty else { return }
 
-        let plistData: Data
-        if let nullIdx = data.lastIndex(of: 0), nullIdx < data.count - 100 {
-            plistData = Data(data.suffix(from: data.index(after: nullIdx)))
-        } else {
-            plistData = data
+        // Every record begins with an "<?xml" declaration, so those are the
+        // record boundaries — no assumptions about NUL delimiters. A record
+        // spans [start, nextStart), trimmed of trailing NUL/whitespace so
+        // both NUL-delimited and plain-concatenated layouts parse without
+        // losing a byte of the preceding record. Newest first; a mid-write
+        // newest record simply fails to parse and the next one wins.
+        let xmlTag = Data("<?xml".utf8)
+        var bounds: [Int] = []
+        var searchFrom = data.startIndex
+        while let r = data.range(of: xmlTag, in: searchFrom..<data.endIndex) {
+            bounds.append(r.lowerBound)
+            if bounds.count > 10 { bounds.removeFirst() }
+            searchFrom = data.index(after: r.upperBound)
         }
+        guard !bounds.isEmpty else { return }
 
-        guard plistData.count > 100,
-              let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any] else { return }
-        parseMetrics(plist)
+        for j in stride(from: bounds.count - 1, through: 0, by: -1) {
+            let lo = bounds[j]
+            let hi = (j + 1 < bounds.count) ? bounds[j + 1] : data.count
+            guard hi > lo + 100 else { continue }
+            var candidate = Data(data[lo..<hi])
+            while let last = candidate.last, last == 0 || last <= 0x20 {
+                candidate.removeLast()
+            }
+            guard candidate.count > 100,
+                  let plist = try? PropertyListSerialization.propertyList(from: candidate, options: [], format: nil) as? [String: Any],
+                  plist["processor"] != nil else { continue }
+            parseMetrics(plist)
+            return
+        }
+    }
+
+    // MARK: - P/E cluster grouping
+
+    /// hw.perflevel0 is the performance level on Apple Silicon — the same
+    /// source the chip header in SystemMetricsService reads.
+    private static let perfLevelCounts: (p: Int, e: Int)? = {
+        var levelCount: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("hw.nperflevels", &levelCount, &size, nil, 0) == 0, levelCount > 0 else { return nil }
+        var p = 0, e = 0
+        for level in 0..<Int(levelCount) {
+            var coreCount: Int32 = 0
+            var coreSize = MemoryLayout<Int32>.size
+            guard sysctlbyname("hw.perflevel\(level).logicalcpu", &coreCount, &coreSize, nil, 0) == 0 else { continue }
+            if level == 0 { p = Int(coreCount) } else { e = Int(coreCount) }
+        }
+        guard p > 0, e > 0 else { return nil }
+        return (p, e)
+    }()
+
+    /// Cluster names lie on some silicon: macOS 27 on the M5 Ultra names the
+    /// ten performance cores "S*-Cluster" while four "P*-Cluster" entries are
+    /// the twenty efficiency cores. So partition clusters by matching total
+    /// core counts against the perflevel counts; ambiguous splits (4+4 chips,
+    /// or 5-core clusters that sum the same several ways) break on the group
+    /// whose lowest member clock is highest. Name prefixes stay as the
+    /// fallback when sysctl gives nothing.
+    private static func groupClusterUsages(_ infos: [(name: String, coreCount: Int, maxFreq: Double, usage: Double)]) -> (p: Double, e: Double) {
+        func average(_ usages: [Double]) -> Double {
+            usages.isEmpty ? 0 : usages.reduce(0, +) / Double(usages.count)
+        }
+        let n = infos.count
+        if let counts = perfLevelCounts, n > 0, n < 20 {
+            var bestP: [Double]?
+            var bestE: [Double]?
+            var bestScore = -1.0
+            for mask in 1..<(1 << n) {
+                var sumP = 0, sumE = 0
+                var pU = [Double](), eU = [Double]()
+                var minPFreq = Double.greatestFiniteMagnitude
+                for i in 0..<n {
+                    if mask >> i & 1 == 1 {
+                        sumP += infos[i].coreCount
+                        pU.append(infos[i].usage)
+                        minPFreq = min(minPFreq, infos[i].maxFreq)
+                    } else {
+                        sumE += infos[i].coreCount
+                        eU.append(infos[i].usage)
+                    }
+                }
+                guard sumP == counts.p, sumE == counts.e else { continue }
+                if minPFreq > bestScore { bestScore = minPFreq; bestP = pU; bestE = eU }
+            }
+            if let pU = bestP, let eU = bestE { return (average(pU), average(eU)) }
+        }
+        var (eU, pU) = ([Double](), [Double]())
+        for i in infos {
+            if i.name.hasPrefix("E") || i.name.hasPrefix("S") { eU.append(i.usage) } else { pU.append(i.usage) }
+        }
+        return (average(pU), average(eU))
     }
 
     private func parseMetrics(_ plist: [String: Any]) {
@@ -410,23 +489,61 @@ do shell script "\(self.appleScriptString(shellScript))" with administrator priv
 
         if let proc = plist["processor"] as? [String: Any] {
             if let clusters = proc["clusters"] as? [[String: Any]] {
-                var (eUsages, pUsages) = ([Double](), [Double]())
+                let elapsedNs = plist["elapsed_ns"] as? Double
+                var infos: [(name: String, coreCount: Int, maxFreq: Double, usage: Double)] = []
                 for c in clusters {
-                    guard let name = c["name"] as? String, let idle = c["idle_ratio"] as? Double else { continue }
-                    let usage = (1.0 - idle) * 100.0
-                    if name.hasPrefix("E") { eUsages.append(usage) } else { pUsages.append(usage) }
+                    guard let name = c["name"] as? String else { continue }
+                    // macOS 26/27 zeroes the cluster-level idle_ratio/idle_ns
+                    // but populates the per-core cpus array, so average the
+                    // cores' idle ratios; the cluster keys stay as the
+                    // older-macOS fallback.
+                    var coreUsages = [Double]()
+                    var coreCount = 0
+                    if let cpus = c["cpus"] as? [[String: Any]] {
+                        coreCount = cpus.count
+                        for core in cpus {
+                            if let r = core["idle_ratio"] as? Double {
+                                coreUsages.append((1.0 - r) * 100.0)
+                            } else if let ns = core["idle_ns"] as? Double, let e = elapsedNs, e > 0 {
+                                coreUsages.append((1.0 - ns / e) * 100.0)
+                            }
+                        }
+                    }
+                    if coreUsages.isEmpty, let idle = c["idle_ratio"] as? Double {
+                        coreUsages.append((1.0 - idle) * 100.0)
+                    }
+                    guard !coreUsages.isEmpty else { continue }
+                    let usage = coreUsages.reduce(0, +) / Double(coreUsages.count)
+                    infos.append((name, max(coreCount, 1), (c["freq_hz"] as? Double) ?? 0, usage))
                 }
-                if !eUsages.isEmpty { eCPU = eUsages.reduce(0, +) / Double(eUsages.count) }
-                if !pUsages.isEmpty { pCPU = pUsages.reduce(0, +) / Double(pUsages.count) }
+                let grouped = PowerMetricsDaemon.groupClusterUsages(infos)
+                eCPU = grouped.e
+                pCPU = grouped.p
             }
-            if let e = proc["cpu_energy"] as? Double { cpuPwr = e / sampleIntervalMs }
-            pkgPwr = ((proc["combined_power"] ?? proc["package_energy"]) as? Double ?? 0) / sampleIntervalMs
-            if let e = proc["ane_energy"] as? Double { anePwr = e / sampleIntervalMs }
+            // macOS 26/27 powermetrics plists carry ready-made power in
+            // milliwatts (cpu_power, gpu_power, ane_power, combined_power);
+            // older versions only expose per-sample energy in mJ, which the
+            // fallback formulas below convert with the sample interval.
+            if let p = proc["cpu_power"] as? Double { cpuPwr = p / 1000.0 }
+            else if let e = proc["cpu_energy"] as? Double { cpuPwr = e / sampleIntervalMs }
+            if let p = proc["gpu_power"] as? Double { gpuPwr = p / 1000.0 }
+            if let p = proc["ane_power"] as? Double { anePwr = p / 1000.0 }
+            else if let e = proc["ane_energy"] as? Double { anePwr = e / sampleIntervalMs }
+            if let p = proc["combined_power"] as? Double { pkgPwr = p / 1000.0 }
+            else if let e = proc["package_energy"] as? Double { pkgPwr = e / sampleIntervalMs }
         }
 
         if let g = plist["gpu"] as? [String: Any] {
-            if let idle = g["idle_ratio"] as? Double { gpu = (1.0 - idle) * 100.0 }
-            if let e = g["gpu_energy"] as? Double { gpuPwr = e / sampleIntervalMs }
+            // macOS 26/27 zeroes gpu.idle_ratio too; the DVFM state table
+            // carries the real time split — time in the lowest frequency
+            // state is idle time, everything above it is busy.
+            if let states = g["dvfm_states"] as? [[String: Any]],
+               let lowest = states.first, let r = lowest["used_ratio"] as? Double {
+                gpu = (1.0 - r) * 100.0
+            } else if let idle = g["idle_ratio"] as? Double {
+                gpu = (1.0 - idle) * 100.0
+            }
+            if gpuPwr == 0, let e = g["gpu_energy"] as? Double { gpuPwr = e / sampleIntervalMs }
         }
 
         DispatchQueue.main.async {
