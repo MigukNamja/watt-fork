@@ -196,7 +196,17 @@ WATT_COLLECTOR_EOF
 /bin/chmod 755 '\(self.collectorScriptPath)'
 /bin/chown root:wheel '\(self.collectorScriptPath)'
 /bin/launchctl bootout system '\(self.daemonPlistPath)' 2>/dev/null || true
-/bin/launchctl bootstrap system '\(self.daemonPlistPath)'
+# bootout is asynchronous: bootstrapping the same label right after can
+# collide with launchd's teardown ("Operation already in progress"), which
+# would fail the whole install under `set -e`. Retry briefly instead.
+BOOTSTRAP_TRIES=0
+until /bin/launchctl bootstrap system '\(self.daemonPlistPath)'; do
+  BOOTSTRAP_TRIES=$((BOOTSTRAP_TRIES+1))
+  if [ "$BOOTSTRAP_TRIES" -ge 10 ]; then
+    exit 1
+  fi
+  /bin/sleep 1
+done
 """
 
             let promptText = """
@@ -244,7 +254,15 @@ do shell script "\(self.appleScriptString(shellScript))" with administrator priv
                         if output.contains("User canceled") || output.contains("-128") {
                             self.lastError = "Setup cancelled"
                         } else {
-                            self.lastError = "Installation failed"
+                            // Surface the actual shell/launchd error instead of
+                            // a generic string, so a failed install is diagnosable
+                            // from the UI alone.
+                            let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if trimmed.isEmpty {
+                                self.lastError = "Installation failed (exit \(process.terminationStatus))"
+                            } else {
+                                self.lastError = "Installation failed: \(trimmed.prefix(300))"
+                            }
                         }
                         self.isInstalled = false
                     }
@@ -286,15 +304,25 @@ do shell script "\(self.appleScriptString(shellScript))" with administrator priv
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
             process.arguments = ["-e", appleScript]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
 
             do {
                 try process.run()
                 process.waitUntilExit()
 
                 DispatchQueue.main.async {
-                    self.isInstalled = false
-                    self.isRunning = false
-                    self.stopReading()
+                    if process.terminationStatus == 0 {
+                        self.isInstalled = false
+                        self.isRunning = false
+                        self.stopReading()
+                        self.lastError = nil
+                    } else {
+                        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+                        self.lastError = trimmed.isEmpty ? "Uninstall failed (exit \(process.terminationStatus))" : "Uninstall failed: \(trimmed.prefix(300))"
+                    }
                 }
             } catch {
                 DispatchQueue.main.async {
