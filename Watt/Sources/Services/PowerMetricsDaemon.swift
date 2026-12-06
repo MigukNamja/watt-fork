@@ -369,40 +369,57 @@ do shell script "\(self.appleScriptString(shellScript))" with administrator priv
             lastFileModDate = modDate
         }
 
-        // Read only the TAIL of the file (last 64KB): a single plist sample
-        // is ~8-15KB, and the collector wrapper rotates the file every few
-        // minutes, so the tail always holds the freshest samples. (Issue #1,
-        // task 4: growth is now bounded on the daemon side by rotation; the
-        // app's old in-place truncation was dead code — it could not run
-        // while Watt was closed, and a root-owned file made it a silent
-        // no-op even while open.)
+        // Read only the TAIL of the file, then split it into records and
+        // parse the newest one that parses. (Issue #1, task 4: growth is
+        // bounded on the daemon side by rotation; the app's old in-place
+        // truncation was dead code.) On-device lessons from an M5 Ultra
+        // (Mac17,15):
+        //  - a single sample is ~100KB there (30 CPU cores + 64 GPUs of
+        //    per-core frequency/residency data), NOT the 8-15KB a laptop
+        //    produces — the old 64KB window could miss whole records;
+        //  - the newest record may be mid-write, so parsing must fall back
+        //    to older records instead of giving up.
         guard let handle = FileHandle(forReadingAtPath: metricsFilePath) else { return }
         defer { try? handle.close() }
 
-        let tailSize: UInt64 = 65536
+        let tailSize: UInt64 = 1024 * 1024
         let fileSize = handle.seekToEndOfFile()
-
-        let readStart: UInt64
-        if fileSize > tailSize {
-            readStart = fileSize - tailSize
-            handle.seek(toFileOffset: readStart)
-        } else {
-            handle.seek(toFileOffset: 0)
-        }
-
+        let readStart = fileSize > tailSize ? fileSize - tailSize : 0
+        handle.seek(toFileOffset: readStart)
+        // readDataToEndOfFile returns a fresh, 0-based Data.
         let data = handle.readDataToEndOfFile()
         guard !data.isEmpty else { return }
 
-        let plistData: Data
-        if let nullIdx = data.lastIndex(of: 0), nullIdx < data.count - 100 {
-            plistData = Data(data.suffix(from: data.index(after: nullIdx)))
-        } else {
-            plistData = data
+        // Every record begins with an "<?xml" declaration, so those are the
+        // record boundaries — no assumptions about NUL delimiters. A record
+        // spans [start, nextStart), trimmed of trailing NUL/whitespace so
+        // both NUL-delimited and plain-concatenated layouts parse without
+        // losing a byte of the preceding record. Newest first; a mid-write
+        // newest record simply fails to parse and the next one wins.
+        let xmlTag = Data("<?xml".utf8)
+        var bounds: [Int] = []
+        var searchFrom = data.startIndex
+        while let r = data.range(of: xmlTag, in: searchFrom..<data.endIndex) {
+            bounds.append(r.lowerBound)
+            if bounds.count > 10 { bounds.removeFirst() }
+            searchFrom = data.index(after: r.upperBound)
         }
+        guard !bounds.isEmpty else { return }
 
-        guard plistData.count > 100,
-              let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any] else { return }
-        parseMetrics(plist)
+        for j in stride(from: bounds.count - 1, through: 0, by: -1) {
+            let lo = bounds[j]
+            let hi = (j + 1 < bounds.count) ? bounds[j + 1] : data.count
+            guard hi > lo + 100 else { continue }
+            var candidate = Data(data[lo..<hi])
+            while let last = candidate.last, last == 0 || last <= 0x20 {
+                candidate.removeLast()
+            }
+            guard candidate.count > 100,
+                  let plist = try? PropertyListSerialization.propertyList(from: candidate, options: [], format: nil) as? [String: Any],
+                  plist["processor"] != nil else { continue }
+            parseMetrics(plist)
+            return
+        }
     }
 
     private func parseMetrics(_ plist: [String: Any]) {
