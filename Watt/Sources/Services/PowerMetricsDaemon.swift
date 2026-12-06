@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 class PowerMetricsDaemon: ObservableObject {
     static let shared = PowerMetricsDaemon()
@@ -422,13 +423,74 @@ do shell script "\(self.appleScriptString(shellScript))" with administrator priv
         }
     }
 
+    // MARK: - P/E cluster grouping
+
+    /// hw.perflevel0 is the performance level on Apple Silicon — the same
+    /// source the chip header in SystemMetricsService reads.
+    private static let perfLevelCounts: (p: Int, e: Int)? = {
+        var levelCount: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("hw.nperflevels", &levelCount, &size, nil, 0) == 0, levelCount > 0 else { return nil }
+        var p = 0, e = 0
+        for level in 0..<Int(levelCount) {
+            var coreCount: Int32 = 0
+            var coreSize = MemoryLayout<Int32>.size
+            guard sysctlbyname("hw.perflevel\(level).logicalcpu", &coreCount, &coreSize, nil, 0) == 0 else { continue }
+            if level == 0 { p = Int(coreCount) } else { e = Int(coreCount) }
+        }
+        guard p > 0, e > 0 else { return nil }
+        return (p, e)
+    }()
+
+    /// Cluster names lie on some silicon: macOS 27 on the M5 Ultra names the
+    /// ten performance cores "S*-Cluster" while four "P*-Cluster" entries are
+    /// the twenty efficiency cores. So partition clusters by matching total
+    /// core counts against the perflevel counts; ambiguous splits (4+4 chips,
+    /// or 5-core clusters that sum the same several ways) break on the group
+    /// whose lowest member clock is highest. Name prefixes stay as the
+    /// fallback when sysctl gives nothing.
+    private static func groupClusterUsages(_ infos: [(name: String, coreCount: Int, maxFreq: Double, usage: Double)]) -> (p: Double, e: Double) {
+        func average(_ usages: [Double]) -> Double {
+            usages.isEmpty ? 0 : usages.reduce(0, +) / Double(usages.count)
+        }
+        let n = infos.count
+        if let counts = perfLevelCounts, n > 0, n < 20 {
+            var bestP: [Double]?
+            var bestE: [Double]?
+            var bestScore = -1.0
+            for mask in 1..<(1 << n) {
+                var sumP = 0, sumE = 0
+                var pU = [Double](), eU = [Double]()
+                var minPFreq = Double.greatestFiniteMagnitude
+                for i in 0..<n {
+                    if mask >> i & 1 == 1 {
+                        sumP += infos[i].coreCount
+                        pU.append(infos[i].usage)
+                        minPFreq = min(minPFreq, infos[i].maxFreq)
+                    } else {
+                        sumE += infos[i].coreCount
+                        eU.append(infos[i].usage)
+                    }
+                }
+                guard sumP == counts.p, sumE == counts.e else { continue }
+                if minPFreq > bestScore { bestScore = minPFreq; bestP = pU; bestE = eU }
+            }
+            if let pU = bestP, let eU = bestE { return (average(pU), average(eU)) }
+        }
+        var (eU, pU) = ([Double](), [Double]())
+        for i in infos {
+            if i.name.hasPrefix("E") || i.name.hasPrefix("S") { eU.append(i.usage) } else { pU.append(i.usage) }
+        }
+        return (average(pU), average(eU))
+    }
+
     private func parseMetrics(_ plist: [String: Any]) {
         var (eCPU, pCPU, gpu, cpuPwr, gpuPwr, anePwr, pkgPwr) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
         if let proc = plist["processor"] as? [String: Any] {
             if let clusters = proc["clusters"] as? [[String: Any]] {
-                var (eUsages, pUsages) = ([Double](), [Double]())
                 let elapsedNs = plist["elapsed_ns"] as? Double
+                var infos: [(name: String, coreCount: Int, maxFreq: Double, usage: Double)] = []
                 for c in clusters {
                     guard let name = c["name"] as? String else { continue }
                     // macOS 26/27 zeroes the cluster-level idle_ratio/idle_ns
@@ -436,7 +498,9 @@ do shell script "\(self.appleScriptString(shellScript))" with administrator priv
                     // cores' idle ratios; the cluster keys stay as the
                     // older-macOS fallback.
                     var coreUsages = [Double]()
+                    var coreCount = 0
                     if let cpus = c["cpus"] as? [[String: Any]] {
+                        coreCount = cpus.count
                         for core in cpus {
                             if let r = core["idle_ratio"] as? Double {
                                 coreUsages.append((1.0 - r) * 100.0)
@@ -450,13 +514,11 @@ do shell script "\(self.appleScriptString(shellScript))" with administrator priv
                     }
                     guard !coreUsages.isEmpty else { continue }
                     let usage = coreUsages.reduce(0, +) / Double(coreUsages.count)
-                    // Apple Silicon cluster names: "P*" is performance;
-                    // efficiency clusters are "E*" on older macOS and
-                    // "S*-Cluster" on macOS 26/27 (verified on an M5 Ultra).
-                    if name.hasPrefix("E") || name.hasPrefix("S") { eUsages.append(usage) } else { pUsages.append(usage) }
+                    infos.append((name, max(coreCount, 1), (c["freq_hz"] as? Double) ?? 0, usage))
                 }
-                if !eUsages.isEmpty { eCPU = eUsages.reduce(0, +) / Double(eUsages.count) }
-                if !pUsages.isEmpty { pCPU = pUsages.reduce(0, +) / Double(pUsages.count) }
+                let grouped = PowerMetricsDaemon.groupClusterUsages(infos)
+                eCPU = grouped.e
+                pCPU = grouped.p
             }
             // macOS 26/27 powermetrics plists carry ready-made power in
             // milliwatts (cpu_power, gpu_power, ane_power, combined_power);
