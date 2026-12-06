@@ -24,6 +24,8 @@ targets:
     sources:
       - path: Watt/Sources
         type: group
+        excludes:
+          - "Tests"
       - path: Watt/Resources
         type: group
     postCompileScripts:
@@ -70,3 +72,14 @@ targets:
       path: Watt/Resources/Watt.entitlements
       properties:
         com.apple.security.app-sandbox: false
+
+  WattTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Watt/Sources/Tests
+    dependencies:
+      - target: Watt
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES

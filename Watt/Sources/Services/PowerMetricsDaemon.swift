@@ -484,6 +484,28 @@ do shell script "\(self.appleScriptString(shellScript))" with administrator priv
         return (average(pU), average(eU))
     }
 
+    /// GPU utilization is the share of the sample the GPU spent in any DVFS
+    /// (active) state. powermetrics books idle time outside the state table,
+    /// so the residency of one state says nothing about idleness; summing
+    /// every state's used_ratio reads ~0% at idle and ~100% under load.
+    /// Older plists without a state table fall back to 1 - idle_ratio, which
+    /// is only trusted when it is a plausible positive idle share.
+    static func gpuUsage(from gpu: [String: Any]) -> Double? {
+        if let states = gpu["dvfm_states"] as? [[String: Any]] {
+            var ratios: [Double] = []
+            for state in states {
+                guard let r = state["used_ratio"] as? Double else { continue }
+                ratios.append(r)
+            }
+            guard !ratios.isEmpty else { return nil }
+            return min(max(ratios.reduce(0, +), 0), 1) * 100.0
+        }
+        if let idle = gpu["idle_ratio"] as? Double, idle > 0, idle <= 1 {
+            return (1.0 - idle) * 100.0
+        }
+        return nil
+    }
+
     private func parseMetrics(_ plist: [String: Any]) {
         var (eCPU, pCPU, gpu, cpuPwr, gpuPwr, anePwr, pkgPwr) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
@@ -534,15 +556,7 @@ do shell script "\(self.appleScriptString(shellScript))" with administrator priv
         }
 
         if let g = plist["gpu"] as? [String: Any] {
-            // macOS 26/27 zeroes gpu.idle_ratio too; the DVFM state table
-            // carries the real time split — time in the lowest frequency
-            // state is idle time, everything above it is busy.
-            if let states = g["dvfm_states"] as? [[String: Any]],
-               let lowest = states.first, let r = lowest["used_ratio"] as? Double {
-                gpu = (1.0 - r) * 100.0
-            } else if let idle = g["idle_ratio"] as? Double {
-                gpu = (1.0 - idle) * 100.0
-            }
+            if let usage = PowerMetricsDaemon.gpuUsage(from: g) { gpu = usage }
             if gpuPwr == 0, let e = g["gpu_energy"] as? Double { gpuPwr = e / sampleIntervalMs }
         }
 
