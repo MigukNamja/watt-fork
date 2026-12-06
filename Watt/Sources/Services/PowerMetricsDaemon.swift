@@ -184,7 +184,7 @@ set -e
 /bin/rm -f '/tmp/watt_powermetrics.plist' '/tmp/watt-install-plist.plist'
 /bin/mkdir -p '\(self.dataDirectory)'
 /bin/chmod 755 '\(self.dataDirectory)'
-/bin/chown root:wheel '\(self.dataDirectory)'
+/usr/sbin/chown root:wheel '\(self.dataDirectory)'
 cat > '\(self.daemonPlistPath)' <<'WATT_DAEMON_PLIST_EOF'
 \(daemonPlist)
 WATT_DAEMON_PLIST_EOF
@@ -192,9 +192,9 @@ cat > '\(self.collectorScriptPath)' <<'WATT_COLLECTOR_EOF'
 \(collectorScript)
 WATT_COLLECTOR_EOF
 /bin/chmod 644 '\(self.daemonPlistPath)'
-/bin/chown root:wheel '\(self.daemonPlistPath)'
+/usr/sbin/chown root:wheel '\(self.daemonPlistPath)'
 /bin/chmod 755 '\(self.collectorScriptPath)'
-/bin/chown root:wheel '\(self.collectorScriptPath)'
+/usr/sbin/chown root:wheel '\(self.collectorScriptPath)'
 /bin/launchctl bootout system '\(self.daemonPlistPath)' 2>/dev/null || true
 # bootout is asynchronous: bootstrapping the same label right after can
 # collide with launchd's teardown ("Operation already in progress"), which
