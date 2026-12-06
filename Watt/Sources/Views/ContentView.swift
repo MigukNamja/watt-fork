@@ -815,8 +815,12 @@ struct SettingsView: View {
                     }
                 }
 
-                if daemon.isInstalled {
-                    SettingsSection(title: "Metrics Service") {
+                // Always visible (issue #1, task 5): installing the root
+                // service is an explicit user action, so the section offers
+                // it with a full description instead of appearing only after
+                // an unprompted install.
+                SettingsSection(title: "Metrics Service") {
+                    if daemon.isInstalled {
                         if showUninstallConfirmation {
                             HStack(spacing: 8) {
                                 Text("Remove service?")
@@ -853,6 +857,33 @@ struct SettingsView: View {
                                 .controlSize(.small)
                             }
                             .font(.system(size: 11))
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if daemon.needsReinstall {
+                                Text("An outdated version of the metrics service is installed. It runs as root, writes its data to a shared writable location, and can grow without bound. Reinstalling replaces it with the hardened version (root-owned data directory, automatic rotation).")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else {
+                                Text("CPU, GPU, and ANE metrics need a background service that runs Apple's powermetrics tool as root. It starts at every boot and keeps running (launchd KeepAlive), and it writes a telemetry file Watt rotates automatically. Watt never installs it without you.")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+
+                            if let error = daemon.lastError {
+                                Text(error)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.red)
+                            }
+
+                            Button(daemon.needsReinstall ? "Reinstall Metrics Service…" : "Install Metrics Service…") {
+                                daemon.lastError = nil
+                                daemon.install()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
                         }
                     }
                 }
