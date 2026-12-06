@@ -431,19 +431,30 @@ do shell script "\(self.appleScriptString(shellScript))" with administrator priv
                 for c in clusters {
                     guard let name = c["name"] as? String, let idle = c["idle_ratio"] as? Double else { continue }
                     let usage = (1.0 - idle) * 100.0
-                    if name.hasPrefix("E") { eUsages.append(usage) } else { pUsages.append(usage) }
+                    // Apple Silicon cluster names: "P*" is performance;
+                    // efficiency clusters are "E*" on older macOS and
+                    // "S*-Cluster" on macOS 26/27 (verified on an M5 Ultra).
+                    if name.hasPrefix("E") || name.hasPrefix("S") { eUsages.append(usage) } else { pUsages.append(usage) }
                 }
                 if !eUsages.isEmpty { eCPU = eUsages.reduce(0, +) / Double(eUsages.count) }
                 if !pUsages.isEmpty { pCPU = pUsages.reduce(0, +) / Double(pUsages.count) }
             }
-            if let e = proc["cpu_energy"] as? Double { cpuPwr = e / sampleIntervalMs }
-            pkgPwr = ((proc["combined_power"] ?? proc["package_energy"]) as? Double ?? 0) / sampleIntervalMs
-            if let e = proc["ane_energy"] as? Double { anePwr = e / sampleIntervalMs }
+            // macOS 26/27 powermetrics plists carry ready-made power in
+            // milliwatts (cpu_power, gpu_power, ane_power, combined_power);
+            // older versions only expose per-sample energy in mJ, which the
+            // fallback formulas below convert with the sample interval.
+            if let p = proc["cpu_power"] as? Double { cpuPwr = p / 1000.0 }
+            else if let e = proc["cpu_energy"] as? Double { cpuPwr = e / sampleIntervalMs }
+            if let p = proc["gpu_power"] as? Double { gpuPwr = p / 1000.0 }
+            if let p = proc["ane_power"] as? Double { anePwr = p / 1000.0 }
+            else if let e = proc["ane_energy"] as? Double { anePwr = e / sampleIntervalMs }
+            if let p = proc["combined_power"] as? Double { pkgPwr = p / 1000.0 }
+            else if let e = proc["package_energy"] as? Double { pkgPwr = e / sampleIntervalMs }
         }
 
         if let g = plist["gpu"] as? [String: Any] {
             if let idle = g["idle_ratio"] as? Double { gpu = (1.0 - idle) * 100.0 }
-            if let e = g["gpu_energy"] as? Double { gpuPwr = e / sampleIntervalMs }
+            if gpuPwr == 0, let e = g["gpu_energy"] as? Double { gpuPwr = e / sampleIntervalMs }
         }
 
         DispatchQueue.main.async {
