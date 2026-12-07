@@ -6,16 +6,18 @@ final class GPUUsageTests: XCTestCase {
         PowerMetricsDaemon.gpuUsage(from: dict)
     }
 
-    // M5 Ultra (Mac17,15), macOS 26.2 build 26B131, captured 2026-12-06.
-    // The four settled samples of the idle capture sit at 16-31% GPU, the
-    // pre-fix formula read 96-97% for all of them.
+    // Captures are M5 Ultra (Mac17,15), macOS 26.2 build 26B131, 2026-12-06.
+    // Records are oldest-first; Watt reads the newest, and these captures' last
+    // record reads 18% idle and 79% under load. Record 0 of the idle capture is
+    // excluded on purpose: powermetrics counts everything since its own start as
+    // active there, so its first sample reads a full 100%.
     func testIdleCaptureFromRealHardwareReadsLow() throws {
         for record in 1...4 {
             XCTAssertLessThan(try usage("powermetrics-mac17-15-idle", record: record), 35.0)
         }
     }
 
-    // Same capture, same samples: the pre-fix formula read 96-97%.
+    // The same idle samples through the pre-fix formula: 96-97%.
     func testPreFixFormulaReadsNearFullOnTheSameIdleCapture() throws {
         let gpuDict = try loadCapture("powermetrics-mac17-15-idle")[2]
         let lowest = try XCTUnwrap((gpuDict["dvfm_states"] as? [[String: Any]])?.first)
@@ -67,6 +69,36 @@ final class GPUUsageTests: XCTestCase {
     func testStateRatiosAboveOneAreClamped() throws {
         let usage = try XCTUnwrap(gpu(["dvfm_states": [["used_ratio": 0.8], ["used_ratio": 0.5]]]))
         XCTAssertEqual(usage, 100.0, accuracy: 0.001)
+    }
+
+    // A `-f plist -n N` capture is N plist records concatenated with nothing
+    // between them. Watt's reader finds each record by its "<?xml" opener, so
+    // these fixtures are stored that way and the tests cover the splitting the
+    // live parser has to do.
+    private func loadCapture(_ name: String) throws -> [[String: Any]] {
+        let url = try XCTUnwrap(Bundle.url(forResource: name, withExtension: "plist"), "missing capture \(name).plist")
+        let data = try Data(contentsOf: url)
+        let opener = Data("<?xml".utf8)
+        var bounds: [Int] = []
+        var from = data.startIndex
+        while let r = data.range(of: opener, in: from..<data.endIndex) {
+            bounds.append(r.lowerBound)
+            from = data.index(after: r.upperBound)
+        }
+        var records = [[String: Any]]()
+        for (i, lo) in bounds.enumerated() {
+            let hi = i + 1 < bounds.count ? bounds[i + 1] : data.endIndex
+            var chunk = Data(data[lo..<hi])
+            while let last = chunk.last, last == 0 || last <= 0x20 { chunk.removeLast() }
+            let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: chunk, options: [], format: nil) as? [String: Any])
+            records.append(try XCTUnwrap(plist["gpu"] as? [String: Any]))
+        }
+        XCTAssertFalse(records.isEmpty, "no records in \(name).plist")
+        return records
+    }
+
+    private func usage(_ name: String, record: Int) throws -> Double {
+        try XCTUnwrap(gpu(try loadCapture(name)[record]))
     }
 
     private func loadFixture(_ name: String) throws -> [String: Any] {
