@@ -1,9 +1,8 @@
 import XCTest
-@testable import Watt
 
 final class GPUUsageTests: XCTestCase {
     private func gpu(_ dict: [String: Any]) -> Double? {
-        PowerMetricsDaemon.gpuUsage(from: dict)
+        GPUUsage.percent(from: dict)
     }
 
     // Captures are M5 Ultra (Mac17,15), macOS 26.2 build 26B131, 2026-12-06.
@@ -76,7 +75,7 @@ final class GPUUsageTests: XCTestCase {
     // these fixtures are stored that way and the tests cover the splitting the
     // live parser has to do.
     private func loadCapture(_ name: String) throws -> [[String: Any]] {
-        let url = try XCTUnwrap(Bundle.url(forResource: name, withExtension: "plist"), "missing capture \(name).plist")
+        let url = try XCTUnwrap(Bundle(for: GPUUsageTests.self).url(forResource: name, withExtension: "plist"), "missing capture \(name).plist")
         let data = try Data(contentsOf: url)
         let opener = Data("<?xml".utf8)
         var bounds: [Int] = []
@@ -102,7 +101,7 @@ final class GPUUsageTests: XCTestCase {
     }
 
     private func loadFixture(_ name: String) throws -> [String: Any] {
-        let url = try XCTUnwrap(Bundle.url(forResource: name, withExtension: "plist"), "missing fixture \(name).plist")
+        let url = try XCTUnwrap(Bundle(for: GPUUsageTests.self).url(forResource: name, withExtension: "plist"), "missing fixture \(name).plist")
         let data = try Data(contentsOf: url)
         return try XCTUnwrap(PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any])
     }

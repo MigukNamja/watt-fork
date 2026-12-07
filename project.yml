@@ -76,16 +76,17 @@ targets:
   WattTests:
     type: bundle.unit-test
     platform: macOS
+    # Compiled from source, not linked against the app: the app is an
+    # LSUIElement menu-bar app that starts the root powermetrics daemon on
+    # launch, so hosting the tests inside it would boot that on every run. The
+    # code under test (GPUUsage.swift) has no dependencies beyond Foundation,
+    # so the bundle compiles it directly and stays a plain logic test.
     sources:
       - path: Watt/Sources/Tests
-    dependencies:
-      - target: Watt
+      - path: Watt/Sources/Services/GPUUsage.swift
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
-        # @testable import Watt needs the tests loaded into the app process.
-        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Watt.app/Contents/MacOS/Watt"
-        BUNDLE_LOADER: "$(TEST_HOST)"
 
 schemes:
   Watt:
@@ -95,6 +96,15 @@ schemes:
         WattTests: [test]
     run:
       config: Debug
+    test:
+      config: Debug
+      targets:
+        - WattTests
+      gatherCoverage: false
+  WattTests:
+    build:
+      targets:
+        WattTests: [test]
     test:
       config: Debug
       targets:
