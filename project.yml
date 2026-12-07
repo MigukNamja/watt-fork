@@ -24,6 +24,8 @@ targets:
     sources:
       - path: Watt/Sources
         type: group
+        excludes:
+          - "Tests"
       - path: Watt/Resources
         type: group
     postCompileScripts:
@@ -70,3 +72,45 @@ targets:
       path: Watt/Resources/Watt.entitlements
       properties:
         com.apple.security.app-sandbox: false
+
+  WattTests:
+    type: bundle.unit-test
+    platform: macOS
+    # Compiled from source, not linked against the app: the app is an
+    # LSUIElement menu-bar app that starts the root powermetrics daemon on
+    # launch, so hosting the tests inside it would boot that on every run. The
+    # code under test (GPUUsage.swift) has no dependencies beyond Foundation,
+    # so the bundle compiles it directly and stays a plain logic test.
+    sources:
+      - path: Watt/Sources/Tests
+      - path: Watt/Sources/Services/GPUUsage.swift
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        # The project sets PRODUCT_NAME: Watt for the app. Without overriding it
+        # here the test bundle is also named Watt and both targets write
+        # Watt.swiftmodule into the same Products directory, which Xcode rejects
+        # as "Multiple commands produce".
+        PRODUCT_NAME: WattTests
+        PRODUCT_BUNDLE_IDENTIFIER: com.watt.WattTests
+
+schemes:
+  Watt:
+    build:
+      targets:
+        Watt: all
+        WattTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - WattTests
+  WattTests:
+    build:
+      targets:
+        WattTests: [test]
+    test:
+      config: Debug
+      targets:
+        - WattTests

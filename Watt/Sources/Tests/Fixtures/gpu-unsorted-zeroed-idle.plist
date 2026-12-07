@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>dvfm_states</key>
+	<array>
+		<dict>
+			<key>freq</key>
+			<integer>1620</integer>
+			<key>used_ratio</key>
+			<real>0.9</real>
+		</dict>
+		<dict>
+			<key>freq</key>
+			<integer>338</integer>
+			<key>used_ratio</key>
+			<real>0.02</real>
+		</dict>
+		<dict>
+			<key>freq</key>
+			<integer>796</integer>
+			<key>used_ratio</key>
+			<real>0.0</real>
+		</dict>
+	</array>
+	<key>idle_ns</key>
+	<integer>0</integer>
+	<key>idle_ratio</key>
+	<real>0.0</real>
+</dict>
+</plist>

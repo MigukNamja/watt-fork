@@ -534,15 +534,7 @@ do shell script "\(self.appleScriptString(shellScript))" with administrator priv
         }
 
         if let g = plist["gpu"] as? [String: Any] {
-            // macOS 26/27 zeroes gpu.idle_ratio too; the DVFM state table
-            // carries the real time split — time in the lowest frequency
-            // state is idle time, everything above it is busy.
-            if let states = g["dvfm_states"] as? [[String: Any]],
-               let lowest = states.first, let r = lowest["used_ratio"] as? Double {
-                gpu = (1.0 - r) * 100.0
-            } else if let idle = g["idle_ratio"] as? Double {
-                gpu = (1.0 - idle) * 100.0
-            }
+            if let usage = GPUUsage.percent(from: g) { gpu = usage }
             if gpuPwr == 0, let e = g["gpu_energy"] as? Double { gpuPwr = e / sampleIntervalMs }
         }
 
