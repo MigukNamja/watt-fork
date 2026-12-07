@@ -41,21 +41,21 @@ final class GPUUsageTests: XCTestCase {
                              try usage("powermetrics-mac17-15-loaded", record: 3))
     }
 
+    // These three fixtures hold a bare `gpu` dictionary, unlike the real
+    // captures, which are whole powermetrics records with the gpu dict nested
+    // under a "gpu" key.
     func testIdleSampleReadsNearZero() throws {
-        let plist = try loadFixture("gpu-idle")
-        let usage = try XCTUnwrap(gpu(plist["gpu"] as? [String: Any] ?? [:]))
+        let usage = try XCTUnwrap(gpu(try loadFixture("gpu-idle")))
         XCTAssertEqual(usage, 0.6, accuracy: 0.001)
     }
 
     func testLoadedSampleReadsHigh() throws {
-        let plist = try loadFixture("gpu-loaded")
-        let usage = try XCTUnwrap(gpu(plist["gpu"] as? [String: Any] ?? [:]))
+        let usage = try XCTUnwrap(gpu(try loadFixture("gpu-loaded")))
         XCTAssertGreaterThan(usage, 80.0)
     }
 
     func testZeroedIdleRatioAndUnsortedStatesUseTheWholeStateTable() throws {
-        let plist = try loadFixture("gpu-unsorted-zeroed-idle")
-        let usage = try XCTUnwrap(gpu(plist["gpu"] as? [String: Any] ?? [:]))
+        let usage = try XCTUnwrap(gpu(try loadFixture("gpu-unsorted-zeroed-idle")))
         XCTAssertEqual(usage, 92.0, accuracy: 0.001)
     }
 
