@@ -20,7 +20,8 @@ final class GPUUsageTests: XCTestCase {
     func testPreFixFormulaReadsNearFullOnTheSameIdleCapture() throws {
         let gpuDict = try loadCapture("powermetrics-mac17-15-idle")[2]
         let lowest = try XCTUnwrap((gpuDict["dvfm_states"] as? [[String: Any]])?.first)
-        let preFix = (1.0 - try XCTUnwrap(lowest["used_ratio"] as? Double)) * 100.0
+        let lowestRatio = try XCTUnwrap(lowest["used_ratio"] as? Double)
+        let preFix = (1.0 - lowestRatio) * 100.0
         XCTAssertGreaterThan(preFix, 95.0)
     }
 
