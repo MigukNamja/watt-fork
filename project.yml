@@ -83,3 +83,20 @@ targets:
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
+        # @testable import Watt needs the tests loaded into the app process.
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Watt.app/Contents/MacOS/Watt"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+
+schemes:
+  Watt:
+    build:
+      targets:
+        Watt: all
+        WattTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - WattTests
+      gatherCoverage: false
