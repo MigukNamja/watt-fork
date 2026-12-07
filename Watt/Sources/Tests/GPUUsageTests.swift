@@ -6,6 +6,38 @@ final class GPUUsageTests: XCTestCase {
         PowerMetricsDaemon.gpuUsage(from: dict)
     }
 
+    // M5 Ultra (Mac17,15), macOS 26.2 build 26B131, captured 2026-12-06.
+    // The four settled samples of the idle capture sit at 16-31% GPU, the
+    // pre-fix formula read 96-97% for all of them.
+    func testIdleCaptureFromRealHardwareReadsLow() throws {
+        for record in 1...4 {
+            XCTAssertLessThan(try usage("powermetrics-mac17-15-idle", record: record), 35.0)
+        }
+    }
+
+    // Same capture, same samples: the pre-fix formula read 96-97%.
+    func testPreFixFormulaReadsNearFullOnTheSameIdleCapture() throws {
+        let gpuDict = try loadCapture("powermetrics-mac17-15-idle")[2]
+        let lowest = try XCTUnwrap((gpuDict["dvfm_states"] as? [[String: Any]])?.first)
+        let preFix = (1.0 - try XCTUnwrap(lowest["used_ratio"] as? Double)) * 100.0
+        XCTAssertGreaterThan(preFix, 95.0)
+    }
+
+    func testLoadedCaptureFromRealHardwareReadsHigh() throws {
+        for record in 0...1 {
+            XCTAssertGreaterThan(try usage("powermetrics-mac17-15-loaded", record: record), 85.0)
+        }
+    }
+
+    func testSecondLoadedCaptureFromRealHardwareReadsHigh() throws {
+        XCTAssertGreaterThan(try usage("powermetrics-mac17-15-loaded-evening", record: 0), 90.0)
+    }
+
+    func testLoadedCaptureTracksAFallingLoad() throws {
+        XCTAssertGreaterThan(try usage("powermetrics-mac17-15-loaded", record: 0),
+                             try usage("powermetrics-mac17-15-loaded", record: 3))
+    }
+
     func testIdleSampleReadsNearZero() throws {
         let plist = try loadFixture("gpu-idle")
         let usage = try XCTUnwrap(gpu(plist["gpu"] as? [String: Any] ?? [:]))
