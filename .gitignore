@@ -30,3 +30,5 @@ xcuserdata/
 
 homebrew/
 .ai/
+# Throwaway probes and scratch work; never part of the app or its tests.
+.scratch/
