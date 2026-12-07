@@ -87,6 +87,12 @@ targets:
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
+        # The project sets PRODUCT_NAME: Watt for the app. Without overriding it
+        # here the test bundle is also named Watt and both targets write
+        # Watt.swiftmodule into the same Products directory, which Xcode rejects
+        # as "Multiple commands produce".
+        PRODUCT_NAME: WattTests
+        PRODUCT_BUNDLE_IDENTIFIER: com.watt.WattTests
 
 schemes:
   Watt:
@@ -100,7 +106,6 @@ schemes:
       config: Debug
       targets:
         - WattTests
-      gatherCoverage: false
   WattTests:
     build:
       targets:
@@ -109,4 +114,3 @@ schemes:
       config: Debug
       targets:
         - WattTests
-      gatherCoverage: false
